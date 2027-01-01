@@ -6,17 +6,13 @@ services:
     dockerfilePath: ./Dockerfile
     healthCheckPath: /
     envVars:
-      - key: AFK_URL
-        value: https://console.altare.gg/billing/rewards/afk
+      - key: ALTARE_TOKEN
+        sync: false
+      - key: ALTARE_TENANT
+        sync: false
       - key: START_UTC_HOUR
         value: "0"
       - key: RUN_HOURS
         value: "9"
-      - key: ALTARE_COOKIE
-        sync: false
-      - key: ALTARE_EMAIL
-        sync: false
-      - key: ALTARE_PASSWORD
-        sync: false
       - key: CONTROL_KEY
         generateValue: true

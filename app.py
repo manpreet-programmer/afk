@@ -1,12 +1,15 @@
-"""AFK runner for Render.
+"""Altare AFK runner for Render, v2: API only, no browser.
 
-A small web service that keeps a headless Chromium open on the Altare AFK page
-for a fixed UTC window every day (default 00:00-09:00 UTC).
+Every day in the UTC window (default 00:00-09:00) it keeps the AFK earning
+session alive by calling the console's own API:
+  POST .../rewards/afk/start      once, then
+  POST .../rewards/afk/heartbeat  every 30 s
+and it stops by itself when the daily bolt cap is reached.
 
   GET /        status as JSON
-  GET /logs    the last 200 log lines as text
-  GET /start   start the browser now (add ?key=CONTROL_KEY if one is set)
-  GET /stop    stop the browser now
+  GET /logs    the last 40 log lines as text
+  GET /start   start now   (?key=CONTROL_KEY if one is set)
+  GET /stop    stop now
 """
 import collections
 import os
@@ -17,13 +20,14 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-import afk
+from altare import Altare
 
-AFK_URL = os.environ.get("AFK_URL", "https://console.altare.gg/billing/rewards/afk")
+TOKEN = os.environ.get("ALTARE_TOKEN", "")
+TENANT = os.environ.get("ALTARE_TENANT", "")
 START_UTC_HOUR = int(os.environ.get("START_UTC_HOUR", "0"))
 RUN_HOURS = float(os.environ.get("RUN_HOURS", "9"))
+HEARTBEAT_SECONDS = int(os.environ.get("HEARTBEAT_SECONDS", "30"))
 CONTROL_KEY = os.environ.get("CONTROL_KEY", "")
-CHECK_EVERY = 20  # seconds
 
 logs = collections.deque(maxlen=200)
 
@@ -35,7 +39,6 @@ def log(msg):
 
 
 def in_window(now):
-    """True while the daily run window is open."""
     if RUN_HOURS >= 24:
         return True
     hour = now.hour + now.minute / 60 + now.second / 3600
@@ -47,115 +50,174 @@ def in_window(now):
 
 class Runner:
     def __init__(self):
+        self.client = Altare(TOKEN, TENANT)
+        self.state = "starting"
+        self.beats = 0
+        self.earned = None      # bolts earned today, from /rewards
+        self.cap = None         # daily cap in bolts
+        self.last_code = None
+        self.last_beat_at = None
+        self.cap_reached = False
+        self.force = False      # manual /start outside the window
         self.lock = threading.Lock()
         self.thread = None
-        self.stop_event = threading.Event()
-        self.started_at = None
-        self.running = False
 
-    def start(self, reason):
-        with self.lock:
-            if self.running:
-                return False
-            self.stop_event = threading.Event()
-            self.running = True
-            self.started_at = datetime.now(timezone.utc)
-            self.thread = threading.Thread(
-                target=self._run, args=(self.stop_event,), daemon=True
-            )
-            self.thread.start()
-            log(f"start ({reason})")
-            return True
+    def status(self):
+        now = datetime.now(timezone.utc)
+        end = (START_UTC_HOUR + RUN_HOURS) % 24
+        return {
+            "utc_now": now.isoformat(timespec="seconds"),
+            "in_window": in_window(now),
+            "window_utc": f"{START_UTC_HOUR:02d}:00-{end:02.0f}:00",
+            "state": self.state,
+            "beats": self.beats,
+            "last_code": self.last_code,
+            "last_beat_at": self.last_beat_at,
+            "earned_today_bolts": self.earned,
+            "daily_cap_bolts": self.cap,
+            "tenant": self.client.tenant or None,
+            "token_set": bool(self.client.token),
+            "logs": list(logs)[-5:],
+        }
 
-    def _run(self, stop_event):
-        try:
-            afk.run_session(AFK_URL, stop_event, log)
-        except Exception as e:
-            log(f"session error: {e!r}")
-        finally:
-            with self.lock:
-                self.running = False
-                self.started_at = None
-            log("session ended")
+    def refresh_rewards(self):
+        code, data = self.client.rewards()
+        if code == 200:
+            afk = (data.get("afk") or {}) if isinstance(data, dict) else {}
+            earned = afk.get("earnedTodayCents")
+            cap = afk.get("dailyCapCents")
+            if isinstance(earned, (int, float)):
+                self.earned = round(earned / 100, 2)
+            if isinstance(cap, (int, float)):
+                self.cap = round(cap / 100, 2)
+            if self.cap and self.earned is not None and self.earned >= self.cap:
+                self.cap_reached = True
+        return code, data
 
-    def stop(self, reason):
-        with self.lock:
-            if not self.running:
-                return False
-            self.stop_event.set()
-            log(f"stop requested ({reason})")
-            return True
+    def loop(self):
+        log("runner thread up")
+        if not self.client.token:
+            self.state = "no ALTARE_TOKEN set"
+            log(self.state)
+            return
+
+        code, data = self.client.tenants()
+        if code == 200 and not self.client.tenant:
+            items = data.get("items") or []
+            if items:
+                self.client.tenant = str(items[0].get("id") or "")
+                log(f"tenant {self.client.tenant} found")
+            else:
+                self.state = "no tenant on this token"
+                log(self.state)
+                return
+        elif code in (401, 403):
+            self.state = "token rejected (401/403)"
+            log("token rejected by /api/tenants - paste a fresh manhattan_token")
+            return
+        elif code != 200:
+            log(f"tenant lookup failed: HTTP {code} {str(data)[:200]}")
+
+        self.refresh_rewards()
+        log(f"rewards: earned today {self.earned} / cap {self.cap}")
+
+        while True:
+            try:
+                self.tick()
+            except Exception as e:  # never let the worker die
+                log(f"loop error: {e!r}")
+            time.sleep(HEARTBEAT_SECONDS)
+
+    def tick(self):
+        now = datetime.now(timezone.utc)
+        active = in_window(now) or self.force
+
+        if not active:
+            if self.state not in ("idle (outside window)", "no ALTARE_TOKEN set",
+                                  "token rejected (401/403)"):
+                self.state = "idle (outside window)"
+                log("window closed - not sending heartbeats")
+            return
+
+        if self.cap_reached:
+            if self.state != "daily cap reached":
+                self.state = "daily cap reached"
+                self.client.afk_stop()
+                log(f"daily cap reached ({self.earned} / {self.cap} bolts) - stopped")
+            return
+
+        code, _ = self.client.afk_heartbeat()
+        self.last_code = code
+        self.last_beat_at = datetime.now(timezone.utc).strftime("%H:%M:%S")
+
+        if code == 200:
+            self.beats += 1
+            if self.state != "earning":
+                self.state = "earning"
+                log(f"earning (heartbeat OK, beat {self.beats})")
+        elif code == 409:
+            self.state = "earning"
+        elif code in (400, 404):
+            c2, _ = self.client.afk_start()
+            self.state = "earning" if c2 in (200, 409) else "start failed"
+            log(f"session expired (HTTP {code}) -> afk/start {c2}")
+        elif code in (401, 403):
+            if self.state != "token rejected (401/403)":
+                log(f"token rejected (HTTP {code}) - paste a fresh manhattan_token")
+            self.state = "token rejected (401/403)"
+            return
+        elif code == 429 or code >= 500 or code == 0:
+            self.state = "retrying"
+            log(f"heartbeat HTTP {code} - backing off")
+            time.sleep(min(120, HEARTBEAT_SECONDS * 2))
+            return
+        else:
+            self.state = f"unexpected HTTP {code}"
+            log(f"heartbeat HTTP {code}")
+
+        if self.beats and self.beats % 10 == 0:
+            self.refresh_rewards()
+            log(f"progress: {self.earned} / {self.cap} bolts today")
 
 
 runner = Runner()
-
-
-def scheduler():
-    while True:
-        try:
-            now = datetime.now(timezone.utc)
-            if in_window(now) and not runner.running:
-                runner.start("scheduled window")
-            elif not in_window(now) and runner.running:
-                runner.stop("window over")
-        except Exception as e:
-            log(f"scheduler error: {e!r}")
-        time.sleep(CHECK_EVERY)
-
-
-threading.Thread(target=scheduler, daemon=True).start()
+threading.Thread(target=runner.loop, daemon=True).start()
 
 app = FastAPI()
 
 
-def status():
-    now = datetime.now(timezone.utc)
-    end = (START_UTC_HOUR + RUN_HOURS) % 24
-    if os.environ.get("ALTARE_COOKIE"):
-        login = "cookie"
-    elif os.environ.get("ALTARE_EMAIL"):
-        login = "email+password"
-    else:
-        login = "none"
-    return {
-        "utc_now": now.isoformat(timespec="seconds"),
-        "in_window": in_window(now),
-        "window_utc": f"{START_UTC_HOUR:02d}:00-{end:02.0f}:00",
-        "running": runner.running,
-        "started_at": runner.started_at.isoformat(timespec="seconds") if runner.started_at else None,
-        "url": AFK_URL,
-        "login": login,
-        "logs": list(logs)[-10:],
-    }
-
-
 @app.get("/")
 def root():
-    return JSONResponse(status())
+    return JSONResponse(runner.status())
 
 
 @app.get("/logs")
 def get_logs():
-    return PlainTextResponse("\n".join(logs) or "(no logs yet)")
+    return PlainTextResponse("\n".join(list(logs)[-40:]) or "(no logs yet)")
 
 
-def _check_key(request: Request):
+def _check(request: Request):
     if CONTROL_KEY and request.query_params.get("key") != CONTROL_KEY:
         raise HTTPException(status_code=403, detail="wrong key")
 
 
 @app.get("/start")
 def start_now(request: Request):
-    _check_key(request)
-    started = runner.start("manual")
-    return JSONResponse({"started": started, **status()})
+    _check(request)
+    runner.force = True
+    runner.cap_reached = False
+    log("manual start")
+    return JSONResponse(runner.status())
 
 
 @app.get("/stop")
 def stop_now(request: Request):
-    _check_key(request)
-    stopped = runner.stop("manual")
-    return JSONResponse({"stopped": stopped, **status()})
+    _check(request)
+    runner.force = False
+    runner.client.afk_stop()
+    runner.state = "stopped by hand"
+    log("manual stop")
+    return JSONResponse(runner.status())
 
 
 if __name__ == "__main__":
