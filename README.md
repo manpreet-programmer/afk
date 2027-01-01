@@ -34,6 +34,13 @@ console.altare.gg:
 one into `ALTARE_TOKEN`). It is a password for your account: keep it only in
 Render's environment variables.
 
+## Run window
+
+By default it runs whenever the service is awake and stops itself when the
+daily cap (30 bolts) is reached. Set `RUN_HOURS=9` and `START_UTC_HOUR=0` if
+you want it limited to 00:00-09:00 UTC again. At the UTC day change the cap
+resets and it starts earning again by itself.
+
 ## Deploy (same Render service)
 
 1. Replace the files in the repo with the ones in this zip and push.
@@ -42,14 +49,16 @@ Render's environment variables.
    - `ALTARE_TOKEN` = the token above (required)
    - `ALTARE_TENANT` = optional; leave empty and the app finds the team with
      `GET /api/tenants`
-   - `START_UTC_HOUR` = 0, `RUN_HOURS` = 9 (defaults)
+   - `RUN_HOURS` = 24 (default: run until the cap); set 9 with
+     `START_UTC_HOUR` = 0 to limit it to 00:00-09:00 UTC
 3. Redeploy.
 
 ## Keep it awake
 
-Same as before: cron-job.org pinging `https://<service>.onrender.com/` every
-5 minutes, UTC hours 0-8 (`*/5 0-8 * * *`). A sleeping Render service never
-wakes by itself.
+cron-job.org pinging `https://<service>.onrender.com/` every 5 minutes, all
+hours (`*/5 * * * *`) when RUN_HOURS=24 - or hours 0-8 when the window is 9.
+A sleeping Render service never wakes by itself. 24/7 pings use nearly all
+750 free instance hours of the month.
 
 ## Check it
 

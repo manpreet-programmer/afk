@@ -25,7 +25,7 @@ from altare import Altare
 TOKEN = os.environ.get("ALTARE_TOKEN", "")
 TENANT = os.environ.get("ALTARE_TENANT", "")
 START_UTC_HOUR = int(os.environ.get("START_UTC_HOUR", "0"))
-RUN_HOURS = float(os.environ.get("RUN_HOURS", "9"))
+RUN_HOURS = float(os.environ.get("RUN_HOURS", "24"))  # 24 = no window: run until the daily cap
 HEARTBEAT_SECONDS = int(os.environ.get("HEARTBEAT_SECONDS", "30"))
 CONTROL_KEY = os.environ.get("CONTROL_KEY", "")
 
@@ -59,6 +59,8 @@ class Runner:
         self.last_beat_at = None
         self.cap_reached = False
         self.force = False      # manual /start outside the window
+        self.day = ""
+        self.last_refresh = 0.0
         self.lock = threading.Lock()
         self.thread = None
 
@@ -81,6 +83,7 @@ class Runner:
         }
 
     def refresh_rewards(self):
+        self.last_refresh = time.time()
         code, data = self.client.rewards()
         if code == 200:
             afk = (data.get("afk") or {}) if isinstance(data, dict) else {}
@@ -130,6 +133,15 @@ class Runner:
 
     def tick(self):
         now = datetime.now(timezone.utc)
+
+        # a new UTC day resets the daily cap
+        today = now.strftime("%Y-%m-%d")
+        if today != self.day:
+            self.day = today
+            self.cap_reached = False
+            self.refresh_rewards()
+            log(f"new UTC day {today}: earned today {self.earned} / cap {self.cap}")
+
         active = in_window(now) or self.force
 
         if not active:
@@ -140,11 +152,17 @@ class Runner:
             return
 
         if self.cap_reached:
-            if self.state != "daily cap reached":
-                self.state = "daily cap reached"
-                self.client.afk_stop()
-                log(f"daily cap reached ({self.earned} / {self.cap} bolts) - stopped")
-            return
+            # keep looking at /rewards every 10 minutes in case the cap resets
+            if time.time() - self.last_refresh >= 600:
+                self.refresh_rewards()
+                if not self.cap_reached:
+                    log(f"cap reset: {self.earned} / {self.cap} - earning again")
+            if self.cap_reached:
+                if self.state != "daily cap reached":
+                    self.state = "daily cap reached"
+                    self.client.afk_stop()
+                    log(f"daily cap reached ({self.earned} / {self.cap} bolts) - stopped")
+                return
 
         code, _ = self.client.afk_heartbeat()
         self.last_code = code

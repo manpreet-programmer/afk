@@ -13,6 +13,6 @@ services:
       - key: START_UTC_HOUR
         value: "0"
       - key: RUN_HOURS
-        value: "9"
+        value: "24"
       - key: CONTROL_KEY
         generateValue: true
